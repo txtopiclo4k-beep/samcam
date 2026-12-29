@@ -18,8 +18,10 @@ import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.MediaController;
 import android.widget.TextView;
 import android.widget.Toast;
+import android.widget.VideoView;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -36,6 +38,7 @@ public class PhotoViewer {
 
     private final FrameLayout overlay;
     private final ImageView imageView;
+    private final VideoView videoView;
     private final TextView counter;
     private final LinearLayout topBar;
     private final LinearLayout bottomBar;
@@ -69,6 +72,12 @@ public class PhotoViewer {
         overlay.addView(imageView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
+        videoView = new VideoView(act);
+        videoView.setBackgroundColor(Color.BLACK);
+        videoView.setVisibility(View.GONE);
+        overlay.addView(videoView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
         topBar = new LinearLayout(act);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
@@ -88,8 +97,7 @@ public class PhotoViewer {
         });
         topBar.addView(back);
 
-        View spacer = new View(act);
-        topBar.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+        topBar.addView(new View(act), new LinearLayout.LayoutParams(0, 1, 1f));
 
         counter = new TextView(act);
         counter.setTextColor(Color.WHITE);
@@ -169,12 +177,14 @@ public class PhotoViewer {
                 return true;
             }
         });
-        imageView.setOnTouchListener(new View.OnTouchListener() {
+        View.OnTouchListener tl = new View.OnTouchListener() {
             @Override
             public boolean onTouch(View v, MotionEvent event) {
                 return gd.onTouchEvent(event);
             }
-        });
+        };
+        imageView.setOnTouchListener(tl);
+        videoView.setOnTouchListener(tl);
     }
 
     private int dp(float v) {
@@ -231,9 +241,12 @@ public class PhotoViewer {
         if (photos.isEmpty()) return;
         index = Math.max(0, Math.min(idx, photos.size() - 1));
         showing = true;
+        overlay.animate().cancel();
         overlay.setVisibility(View.VISIBLE);
         overlay.setAlpha(0f);
-        overlay.animate().alpha(1f).setDuration(180).start();
+        overlay.setScaleX(0.95f);
+        overlay.setScaleY(0.95f);
+        overlay.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(220).start();
         setChromeVisible(true);
         displayCurrent();
     }
@@ -242,15 +255,29 @@ public class PhotoViewer {
         if (!showing) return;
         showing = false;
         loadToken++;
-        overlay.setVisibility(View.GONE);
-        imageView.setImageDrawable(null);
-        if (currentBitmap != null) {
-            try {
-                currentBitmap.recycle();
-            } catch (Exception ignored) {
-            }
-            currentBitmap = null;
+        try {
+            videoView.stopPlayback();
+        } catch (Exception ignored) {
         }
+        videoView.setVisibility(View.GONE);
+        overlay.animate().cancel();
+        overlay.animate().alpha(0f).scaleX(0.96f).scaleY(0.96f).setDuration(160)
+                .withEndAction(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!showing) {
+                            overlay.setVisibility(View.GONE);
+                            imageView.setImageDrawable(null);
+                            if (currentBitmap != null) {
+                                try {
+                                    currentBitmap.recycle();
+                                } catch (Exception ignored) {
+                                }
+                                currentBitmap = null;
+                            }
+                        }
+                    }
+                }).start();
         if (onClosed != null) onClosed.run();
     }
 
@@ -261,7 +288,30 @@ public class PhotoViewer {
     }
 
     private void toggleChrome() {
-        setChromeVisible(topBar.getVisibility() != View.VISIBLE);
+        boolean show = topBar.getVisibility() != View.VISIBLE;
+        if (show) {
+            topBar.setVisibility(View.VISIBLE);
+            bottomBar.setVisibility(View.VISIBLE);
+            topBar.setAlpha(0f);
+            bottomBar.setAlpha(0f);
+            topBar.animate().alpha(1f).setDuration(170).start();
+            bottomBar.animate().alpha(1f).setDuration(170).start();
+        } else {
+            topBar.animate().alpha(0f).setDuration(150).withEndAction(new Runnable() {
+                @Override
+                public void run() {
+                    if (!showing) return;
+                    if (topBar.getAlpha() < 0.1f) topBar.setVisibility(View.GONE);
+                }
+            }).start();
+            bottomBar.animate().alpha(0f).setDuration(150).withEndAction(new Runnable() {
+                @Override
+                public void run() {
+                    if (!showing) return;
+                    if (bottomBar.getAlpha() < 0.1f) bottomBar.setVisibility(View.GONE);
+                }
+            }).start();
+        }
     }
 
     private void displayCurrent() {
@@ -272,7 +322,50 @@ public class PhotoViewer {
         if (index < 0) index = 0;
         if (index >= photos.size()) index = photos.size() - 1;
         counter.setText((index + 1) + " / " + photos.size());
-        loadCurrent();
+        File f = photos.get(index);
+        if (PhotoStore.isVideo(f)) {
+            showVideo(f);
+        } else {
+            stopVideo();
+            loadCurrentImage(f);
+        }
+    }
+
+    private void stopVideo() {
+        try {
+            videoView.stopPlayback();
+        } catch (Exception ignored) {
+        }
+        videoView.setVisibility(View.GONE);
+        imageView.setVisibility(View.VISIBLE);
+    }
+
+    private void showVideo(final File f) {
+        loadToken++;
+        imageView.setVisibility(View.GONE);
+        videoView.setVisibility(View.VISIBLE);
+        try {
+            videoView.stopPlayback();
+        } catch (Exception ignored) {
+        }
+        MediaController mc = new MediaController(act);
+        mc.setAnchorView(videoView);
+        videoView.setMediaController(mc);
+        videoView.setVideoPath(f.getAbsolutePath());
+        videoView.setOnPreparedListener(new android.media.MediaPlayer.OnPreparedListener() {
+            @Override
+            public void onPrepared(android.media.MediaPlayer mp) {
+                mp.setLooping(false);
+                videoView.start();
+            }
+        });
+        videoView.setOnErrorListener(new android.media.MediaPlayer.OnErrorListener() {
+            @Override
+            public boolean onError(android.media.MediaPlayer mp, int what, int extra) {
+                Toast.makeText(act, "Не удалось воспроизвести видео", Toast.LENGTH_SHORT).show();
+                return true;
+            }
+        });
     }
 
     private void next() {
@@ -289,8 +382,7 @@ public class PhotoViewer {
         }
     }
 
-    private void loadCurrent() {
-        final File f = photos.get(index);
+    private void loadCurrentImage(final File f) {
         final int token = ++loadToken;
         bg.execute(new Runnable() {
             @Override
@@ -321,6 +413,7 @@ public class PhotoViewer {
                         currentBitmap = result;
                         if (result != null) imageView.setImageBitmap(result);
                         else imageView.setImageDrawable(null);
+                        imageView.setVisibility(View.VISIBLE);
                         if (old != null && old != result) {
                             try {
                                 old.recycle();
@@ -347,7 +440,8 @@ public class PhotoViewer {
                 main.post(new Runnable() {
                     @Override
                     public void run() {
-                        Toast.makeText(act, u != null ? "Сохранено в Галерею · SamCam" : "Не удалось сохранить",
+                        String kind = PhotoStore.isVideo(f) ? "видео" : "снимок";
+                        Toast.makeText(act, u != null ? "Сохранено в Галерею · SamCam" : "Не удалось сохранить " + kind,
                                 Toast.LENGTH_SHORT).show();
                     }
                 });
@@ -366,15 +460,15 @@ public class PhotoViewer {
                     @Override
                     public void run() {
                         if (u == null) {
-                            Toast.makeText(act, "Не удалось подготовить снимок", Toast.LENGTH_SHORT).show();
+                            Toast.makeText(act, "Не удалось подготовить файл", Toast.LENGTH_SHORT).show();
                             return;
                         }
                         try {
                             Intent send = new Intent(Intent.ACTION_SEND);
-                            send.setType("image/jpeg");
+                            send.setType(PhotoStore.mimeOf(f));
                             send.putExtra(Intent.EXTRA_STREAM, u);
                             send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                            act.startActivity(Intent.createChooser(send, "Поделиться снимком"));
+                            act.startActivity(Intent.createChooser(send, "Поделиться"));
                         } catch (Exception e) {
                             Toast.makeText(act, "Нет приложений для отправки", Toast.LENGTH_SHORT).show();
                         }
@@ -387,11 +481,12 @@ public class PhotoViewer {
     private void confirmDelete() {
         if (photos.isEmpty()) return;
         final File f = photos.get(index);
+        boolean video = PhotoStore.isVideo(f);
         String msg = store.isInGallery(f)
-                ? "Снимок будет удалён из приложения и из Галереи."
-                : "Снимок будет удалён из приложения.";
+                ? (video ? "Видео будет удалено из приложения и из Галереи." : "Снимок будет удалён из приложения и из Галереи.")
+                : (video ? "Видео будет удалено из приложения." : "Снимок будет удалён из приложения.");
         new AlertDialog.Builder(act)
-                .setTitle("Удалить снимок?")
+                .setTitle(video ? "Удалить видео?" : "Удалить снимок?")
                 .setMessage(msg)
                 .setPositiveButton("Удалить", new DialogInterface.OnClickListener() {
                     @Override
@@ -403,7 +498,9 @@ public class PhotoViewer {
                 .show();
     }
 
-    private void doDelete(File f) {
+    private void doDelete(final File f) {
+        final boolean wasVideo = PhotoStore.isVideo(f);
+        if (wasVideo) stopVideo();
         bg.execute(new Runnable() {
             @Override
             public void run() {
@@ -419,7 +516,7 @@ public class PhotoViewer {
                             if (index >= photos.size()) index = photos.size() - 1;
                             displayCurrent();
                         }
-                        Toast.makeText(act, "Удалено", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(act, wasVideo ? "Видео удалено" : "Удалено", Toast.LENGTH_SHORT).show();
                     }
                 });
             }

@@ -16,8 +16,15 @@ public class ZoomBar extends View {
         void onZoom(float zoom, boolean fromUser);
     }
 
+    public interface InteractionListener {
+        void onZoomInteractionStart();
+
+        void onZoomInteractionEnd();
+    }
+
     public static final float MAX_ZOOM = 50f;
     private static final float MIN_ZOOM = 1f;
+    private static final float[] PRESETS = {1f, 2f, 3f, 10f, 30f, 50f};
 
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -27,6 +34,7 @@ public class ZoomBar extends View {
 
     private float zoom = 1f;
     private Listener listener;
+    private InteractionListener interactionListener;
     private boolean dragging;
 
     public ZoomBar(Context c) {
@@ -36,8 +44,8 @@ public class ZoomBar extends View {
     public ZoomBar(Context c, AttributeSet a) {
         super(c, a);
         density = c.getResources().getDisplayMetrics().density;
-        textPaint.setColor(Color.WHITE);
-        textPaint.setTextSize(12f * c.getResources().getDisplayMetrics().scaledDensity);
+        textPaint.setColor(0xFF101216);
+        textPaint.setTextSize(12.5f * c.getResources().getDisplayMetrics().scaledDensity);
         textPaint.setTextAlign(Paint.Align.CENTER);
         textPaint.setFakeBoldText(true);
         setClickable(true);
@@ -45,6 +53,10 @@ public class ZoomBar extends View {
 
     public void setListener(Listener l) {
         listener = l;
+    }
+
+    public void setInteractionListener(InteractionListener l) {
+        interactionListener = l;
     }
 
     public float getZoom() {
@@ -72,11 +84,11 @@ public class ZoomBar extends View {
     }
 
     private float pad() {
-        return 22f * density;
+        return 24f * density;
     }
 
     private float trackY() {
-        return getHeight() - 15f * density;
+        return getHeight() - 16f * density;
     }
 
     private float thumbX() {
@@ -87,9 +99,8 @@ public class ZoomBar extends View {
     @Override
     protected void onMeasure(int wSpec, int hSpec) {
         int w = MeasureSpec.getSize(wSpec);
-        int h = (int) (58f * density);
-        int hm = MeasureSpec.getMode(hSpec);
-        if (hm == MeasureSpec.EXACTLY) h = MeasureSpec.getSize(hSpec);
+        int h = (int) (56f * density);
+        if (MeasureSpec.getMode(hSpec) == MeasureSpec.EXACTLY) h = MeasureSpec.getSize(hSpec);
         setMeasuredDimension(w, h);
     }
 
@@ -106,10 +117,10 @@ public class ZoomBar extends View {
         float right = getWidth() - pad();
         if (right <= left) return;
         float ty = trackY();
-        float th = 4f * density;
+        float th = 2.6f * density;
         trackRect.set(left, ty - th / 2f, right, ty + th / 2f);
         paint.setStyle(Paint.Style.FILL);
-        paint.setColor(0x55FFFFFF);
+        paint.setColor(0x3DFFFFFF);
         canvas.drawRoundRect(trackRect, th, th, paint);
 
         float tx = thumbX();
@@ -117,20 +128,27 @@ public class ZoomBar extends View {
         paint.setColor(0xFF4C9AFF);
         canvas.drawRoundRect(trackRect, th, th, paint);
 
-        float tr = dragging ? 11f * density : 9.5f * density;
-        paint.setColor(0x33000000);
-        canvas.drawCircle(tx, ty + 1.5f * density, tr + 1.5f * density, paint);
+        for (float pz : PRESETS) {
+            float px = pad() + zoomToProgress(pz) * (getWidth() - 2f * pad());
+            boolean passed = px <= tx;
+            paint.setColor(passed ? 0xFF4C9AFF : 0x66FFFFFF);
+            canvas.drawCircle(px, ty, (passed ? 2.2f : 1.8f) * density, paint);
+        }
+
+        float tr = dragging ? 8.5f * density : 7f * density;
+        paint.setColor(0x40000000);
+        canvas.drawCircle(tx, ty + 1.2f * density, tr + 1.4f * density, paint);
         paint.setColor(Color.WHITE);
         canvas.drawCircle(tx, ty, tr, paint);
 
         String label = formatZoom(zoom);
         float textW = textPaint.measureText(label);
-        float pillW = textW + 18f * density;
-        float pillH = 22f * density;
+        float pillW = textW + 20f * density;
+        float pillH = 23f * density;
         float pillCy = Math.max(pillH / 2f + 1f * density, ty - 30f * density);
         float px = Math.max(pillW / 2f + 2f * density, Math.min(getWidth() - pillW / 2f - 2f * density, tx));
         pillRect.set(px - pillW / 2f, pillCy - pillH / 2f, px + pillW / 2f, pillCy + pillH / 2f);
-        paint.setColor(0xCC0D0F12);
+        paint.setColor(0xF2FFFFFF);
         canvas.drawRoundRect(pillRect, pillH / 2f, pillH / 2f, paint);
         Paint.FontMetrics fm = textPaint.getFontMetrics();
         float baseline = pillCy - (fm.ascent + fm.descent) / 2f;
@@ -144,6 +162,7 @@ public class ZoomBar extends View {
             case MotionEvent.ACTION_DOWN:
                 if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
                 dragging = true;
+                if (interactionListener != null) interactionListener.onZoomInteractionStart();
                 updateFromTouch(e.getX());
                 return true;
             case MotionEvent.ACTION_MOVE:
@@ -156,6 +175,7 @@ public class ZoomBar extends View {
                     dragging = false;
                     invalidate();
                     performClick();
+                    if (interactionListener != null) interactionListener.onZoomInteractionEnd();
                 }
                 return true;
         }

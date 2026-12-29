@@ -47,7 +47,9 @@ public class PhotoStore {
         File[] files = dir.listFiles();
         if (files != null) {
             for (File f : files) {
-                if (f.isFile() && f.getName().toLowerCase(Locale.US).endsWith(".jpg")) out.add(f);
+                if (!f.isFile()) continue;
+                String n = f.getName().toLowerCase(Locale.US);
+                if (n.endsWith(".jpg") || n.endsWith(".mp4")) out.add(f);
             }
         }
         Collections.sort(out, new Comparator<File>() {
@@ -62,6 +64,19 @@ public class PhotoStore {
     public File newPhotoFile() {
         String name = "IMG_" + new SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(new Date()) + ".jpg";
         return new File(dir, name);
+    }
+
+    public File newVideoFile() {
+        String name = "VID_" + new SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(new Date()) + ".mp4";
+        return new File(dir, name);
+    }
+
+    public static boolean isVideo(File f) {
+        return f != null && f.getName().toLowerCase(Locale.US).endsWith(".mp4");
+    }
+
+    public static String mimeOf(File f) {
+        return isVideo(f) ? "video/mp4" : "image/jpeg";
     }
 
     public void saveBitmap(Bitmap bmp, File out, int quality) throws IOException {
@@ -83,12 +98,16 @@ public class PhotoStore {
     private Uri buildGalleryUri(File f, boolean pending) {
         ContentResolver cr = ctx.getContentResolver();
         ContentValues cv = new ContentValues();
+        boolean video = isVideo(f);
         cv.put(MediaStore.MediaColumns.DISPLAY_NAME, f.getName());
-        cv.put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg");
-        cv.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/SamCam");
-        cv.put(MediaStore.Images.Media.DATE_TAKEN, System.currentTimeMillis());
+        cv.put(MediaStore.MediaColumns.MIME_TYPE, mimeOf(f));
+        cv.put(MediaStore.MediaColumns.RELATIVE_PATH,
+                (video ? Environment.DIRECTORY_MOVIES : Environment.DIRECTORY_PICTURES) + "/SamCam");
+        cv.put(MediaStore.MediaColumns.DATE_ADDED, System.currentTimeMillis() / 1000);
         if (pending) cv.put(MediaStore.MediaColumns.IS_PENDING, 1);
-        return cr.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
+        Uri collection = video ? MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                : MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+        return cr.insert(collection, cv);
     }
 
     public Uri saveToGallery(File f) {

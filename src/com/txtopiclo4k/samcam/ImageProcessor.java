@@ -3,7 +3,9 @@ package com.txtopiclo4k.samcam;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Matrix;
+import android.media.ExifInterface;
 
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -94,11 +96,11 @@ public class ImageProcessor {
     }
 
     public static float sharpStrength(FilterSettings fs) {
-        return fs.sharpness / 100f * 1.1f;
+        return fs.sharpness / 100f * 1.25f;
     }
 
     public static float detailStrength(FilterSettings fs) {
-        return fs.detail / 100f * 0.9f;
+        return fs.detail / 100f * 1.1f;
     }
 
     private static float clamp(float v) {
@@ -174,14 +176,34 @@ public class ImageProcessor {
         return bmp;
     }
 
+    private static int readExifOrientation(byte[] jpeg) {
+        try {
+            ExifInterface exif = new ExifInterface(new ByteArrayInputStream(jpeg));
+            int o = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
+            if (o < 1 || o > 8) return 1;
+            return o;
+        } catch (Throwable t) {
+            return 1;
+        }
+    }
+
+    private static Bitmap transform(Bitmap bmp, Matrix mx) {
+        Bitmap t = Bitmap.createBitmap(bmp, 0, 0, bmp.getWidth(), bmp.getHeight(), mx, true);
+        if (t != bmp) {
+            bmp.recycle();
+            return t;
+        }
+        return bmp;
+    }
+
     public static Bitmap processJpeg(byte[] jpeg, int rotateCw, boolean mirror, float extraZoom,
-                                     FilterSettings fs) {
+                                     float targetAspect, FilterSettings fs) {
         BitmapFactory.Options bounds = new BitmapFactory.Options();
         bounds.inJustDecodeBounds = true;
         BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, bounds);
         int sample = 1;
         long area = (long) bounds.outWidth * bounds.outHeight;
-        while (area / ((long) sample * sample) > 13500000L) {
+        while (area / ((long) sample * sample) > 16000000L) {
             sample *= 2;
         }
         BitmapFactory.Options opts = new BitmapFactory.Options();
@@ -190,15 +212,63 @@ public class ImageProcessor {
         Bitmap bmp = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, opts);
         if (bmp == null) throw new IllegalStateException("Не удалось декодировать снимок");
 
-        int rot = ((rotateCw % 360) + 360) % 360;
-        if (rot != 0 || mirror) {
-            Matrix mx = new Matrix();
+        int exif = readExifOrientation(jpeg);
+        Matrix mx = new Matrix();
+        if (exif == 1) {
+            int rot = ((rotateCw % 360) + 360) % 360;
             if (rot != 0) mx.postRotate(rot);
             if (mirror) mx.postScale(-1f, 1f);
-            Bitmap t = Bitmap.createBitmap(bmp, 0, 0, bmp.getWidth(), bmp.getHeight(), mx, true);
-            if (t != bmp) {
-                bmp.recycle();
-                bmp = t;
+        } else {
+            switch (exif) {
+                case 2:
+                    mx.setScale(-1f, 1f);
+                    break;
+                case 3:
+                    mx.setRotate(180f);
+                    break;
+                case 4:
+                    mx.setScale(1f, -1f);
+                    break;
+                case 5:
+                    mx.setRotate(90f);
+                    mx.postScale(-1f, 1f);
+                    break;
+                case 6:
+                    mx.setRotate(90f);
+                    break;
+                case 7:
+                    mx.setRotate(270f);
+                    mx.postScale(-1f, 1f);
+                    break;
+                case 8:
+                    mx.setRotate(270f);
+                    break;
+                default:
+                    break;
+            }
+            boolean exifFlipped = exif == 2 || exif == 4 || exif == 5 || exif == 7;
+            if (mirror && !exifFlipped) mx.postScale(-1f, 1f);
+        }
+        if (!mx.isIdentity()) bmp = transform(bmp, mx);
+
+        if (targetAspect > 0.05f) {
+            int w = bmp.getWidth();
+            int h = bmp.getHeight();
+            float cur = w / (float) h;
+            if (Math.abs(cur - targetAspect) > 0.01f) {
+                int cw, ch;
+                if (cur > targetAspect) {
+                    ch = h;
+                    cw = Math.max(16, Math.round(h * targetAspect));
+                } else {
+                    cw = w;
+                    ch = Math.max(16, Math.round(w / targetAspect));
+                }
+                int x0 = (w - cw) / 2;
+                int y0 = (h - ch) / 2;
+                Bitmap crop = Bitmap.createBitmap(bmp, x0, y0, cw, ch);
+                if (crop != bmp) bmp.recycle();
+                bmp = crop;
             }
         }
 

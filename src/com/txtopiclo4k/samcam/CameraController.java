@@ -13,26 +13,37 @@ import android.hardware.camera2.CameraMetadata;
 import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.CaptureResult;
 import android.hardware.camera2.TotalCaptureResult;
+import android.hardware.camera2.params.MeteringRectangle;
 import android.hardware.camera2.params.StreamConfigurationMap;
+import android.media.CamcorderProfile;
 import android.media.Image;
 import android.media.ImageReader;
+import android.media.MediaRecorder;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.SystemClock;
 import android.util.Log;
+import android.util.Range;
 import android.util.Size;
 import android.view.Surface;
 
+import java.io.File;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class CameraController {
     private static final String TAG = "SamCamCam";
     public static final int FLASH_OFF = 0;
     public static final int FLASH_AUTO = 1;
     public static final int FLASH_ON = 2;
+
+    public static final int VIDEO_NORMAL = 0;
+    public static final int VIDEO_TIMELAPSE = 1;
+    public static final int VIDEO_SLOW = 2;
+    public static final int VIDEO_FAST = 3;
 
     public static class CameraInfo {
         public boolean front;
@@ -43,6 +54,7 @@ public class CameraController {
         public int previewHeight;
         public int jpegWidth;
         public int jpegHeight;
+        public boolean hasFlash;
     }
 
     public interface Listener {
@@ -50,6 +62,10 @@ public class CameraController {
         void onCameraError(String message);
         void onPhotoCaptured(byte[] jpeg);
         void onCaptureError(String message);
+        void onFocusResult(boolean success);
+        void onRecordingStarted();
+        void onVideoRecorded(File file, int mode);
+        void onVideoError(String message);
     }
 
     private final Context ctx;
@@ -58,6 +74,7 @@ public class CameraController {
     private final Handler handler;
     private final Handler mainHandler;
     private final Listener listener;
+    private final AtomicBoolean recordingActive = new AtomicBoolean(false);
 
     private CameraDevice device;
     private CameraCaptureSession session;
@@ -72,7 +89,16 @@ public class CameraController {
     private float lastSentZoom = -1f;
     private boolean front = false;
     private boolean opening = false;
-    private boolean closed = true;
+
+    private MediaRecorder recorder;
+    private Surface recorderSurface;
+    private File outputFile;
+    private int videoMode = VIDEO_NORMAL;
+    private long recordStartTime;
+
+    private boolean afDone = true;
+    private Runnable focusTimeout;
+    private Runnable revertFocusRunnable;
 
     public CameraController(Context context, Listener l) {
         ctx = context.getApplicationContext();
@@ -137,6 +163,33 @@ public class CameraController {
         });
     }
 
+    public void focusAt(final float sensorX, final float sensorY) {
+        handler.post(new Runnable() {
+            @Override
+            public void run() {
+                focusInternal(sensorX, sensorY);
+            }
+        });
+    }
+
+    public void startVideo(final File out, final int mode, final boolean withAudio, final float zoomRatio) {
+        handler.post(new Runnable() {
+            @Override
+            public void run() {
+                startVideoInternal(out, mode, withAudio, zoomRatio);
+            }
+        });
+    }
+
+    public void stopVideo() {
+        handler.post(new Runnable() {
+            @Override
+            public void run() {
+                stopVideoInternal();
+            }
+        });
+    }
+
     private String findCameraId(boolean wantFront) {
         try {
             String fallback = null;
@@ -187,7 +240,7 @@ public class CameraController {
         for (Size s : sizes) {
             long area = (long) s.getWidth() * s.getHeight();
             if (area < (long) smallest.getWidth() * smallest.getHeight()) smallest = s;
-            if (area <= 13500000L && area > bestArea) {
+            if (area <= 16000000L && area > bestArea) {
                 bestArea = area;
                 best = s;
             }
@@ -233,7 +286,7 @@ public class CameraController {
             ci.sensorOrientation = so != null ? so : 90;
             float minZ = 1f, maxZ = 1f;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                android.util.Range<Float> range = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+                Range<Float> range = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
                 if (range != null) {
                     minZ = range.getLower();
                     maxZ = range.getUpper();
@@ -245,6 +298,8 @@ public class CameraController {
             }
             if (minZ < 1f) minZ = 1f;
             if (maxZ < 1f) maxZ = 1f;
+            Boolean fl = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+            ci.hasFlash = fl != null && fl;
             ci.minZoom = minZ;
             ci.maxZoom = maxZ;
             ci.previewWidth = ps.getWidth();
@@ -290,7 +345,6 @@ public class CameraController {
                 public void onOpened(CameraDevice camera) {
                     device = camera;
                     opening = false;
-                    closed = false;
                     createSession();
                 }
 
@@ -336,17 +390,17 @@ public class CameraController {
         return z;
     }
 
-    private void applyZoomToRequest(CaptureRequest.Builder b) {
+    private void applyZoomToRequest(CaptureRequest.Builder b, float z) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            b.set(CaptureRequest.CONTROL_ZOOM_RATIO, clampZoom(zoom));
+            b.set(CaptureRequest.CONTROL_ZOOM_RATIO, clampZoom(z));
         }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R && info != null) {
             try {
                 Rect sensor = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
                 if (sensor != null) {
-                    float z = clampZoom(zoom);
-                    int cw = Math.round(sensor.width() / z);
-                    int ch = Math.round(sensor.height() / z);
+                    float zz = clampZoom(z);
+                    int cw = Math.round(sensor.width() / zz);
+                    int ch = Math.round(sensor.height() / zz);
                     int cx = sensor.left + (sensor.width() - cw) / 2;
                     int cy = sensor.top + (sensor.height() - ch) / 2;
                     b.set(CaptureRequest.SCALER_CROP_REGION, new Rect(cx, cy, cx + cw, cy + ch));
@@ -363,12 +417,14 @@ public class CameraController {
         b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
         b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
         b.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF);
-        applyZoomToRequest(b);
+        applyZoomToRequest(b, zoom);
         return b;
     }
 
     private void createSession() {
         try {
+            if (device == null || reader == null || previewSurface == null) return;
+            if (recordingActive.get()) return;
             Surface readerSurface = reader.getSurface();
             List<Surface> targets = new ArrayList<>();
             targets.add(previewSurface);
@@ -414,6 +470,7 @@ public class CameraController {
 
     private void applyZoomInternal() {
         if (session == null || device == null || info == null) return;
+        if (recordingActive.get()) return;
         float z = clampZoom(zoom);
         if (Math.abs(z - lastSentZoom) < 0.002f) return;
         try {
@@ -424,9 +481,97 @@ public class CameraController {
         }
     }
 
+    private void focusInternal(float sensorX, float sensorY) {
+        if (session == null || device == null || chars == null || previewSurface == null) {
+            postFocusResult(false);
+            return;
+        }
+        if (recordingActive.get()) return;
+        try {
+            Rect active = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+            if (active == null) {
+                postFocusResult(false);
+                return;
+            }
+            int mw = Math.max(64, active.width() / 9);
+            int mh = Math.max(64, active.height() / 9);
+            int minX = active.left + mw / 2;
+            int maxX = active.right - mw / 2;
+            int minY = active.top + mh / 2;
+            int maxY = active.bottom - mh / 2;
+            int cx = Math.max(minX, Math.min(maxX, Math.round(sensorX)));
+            int cy = Math.max(minY, Math.min(maxY, Math.round(sensorY)));
+            Rect region = new Rect(cx - mw / 2, cy - mh / 2, cx + mw / 2, cy + mh / 2);
+            MeteringRectangle mr = new MeteringRectangle(region, 1000);
+
+            CaptureRequest.Builder b = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+            b.addTarget(previewSurface);
+            b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO);
+            b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
+            b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO);
+            b.set(CaptureRequest.CONTROL_AF_REGIONS, new MeteringRectangle[]{mr});
+            b.set(CaptureRequest.CONTROL_AE_REGIONS, new MeteringRectangle[]{mr});
+            b.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START);
+            applyZoomToRequest(b, zoom);
+
+            afDone = false;
+            if (focusTimeout != null) handler.removeCallbacks(focusTimeout);
+            if (revertFocusRunnable != null) handler.removeCallbacks(revertFocusRunnable);
+
+            focusTimeout = new Runnable() {
+                @Override
+                public void run() {
+                    if (!afDone) {
+                        afDone = true;
+                        postFocusResult(false);
+                        scheduleRevertFocus();
+                    }
+                }
+            };
+            handler.postDelayed(focusTimeout, 1800);
+
+            session.capture(b.build(), new CameraCaptureSession.CaptureCallback() {
+                @Override
+                public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest request, TotalCaptureResult result) {
+                    Integer af = result.get(CaptureResult.CONTROL_AF_STATE);
+                    if (!afDone && af != null && (af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
+                            || af == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED)) {
+                        afDone = true;
+                        if (focusTimeout != null) handler.removeCallbacks(focusTimeout);
+                        postFocusResult(af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED);
+                        scheduleRevertFocus();
+                    }
+                }
+            }, handler);
+        } catch (Exception e) {
+            postFocusResult(false);
+        }
+    }
+
+    private void scheduleRevertFocus() {
+        if (revertFocusRunnable != null) handler.removeCallbacks(revertFocusRunnable);
+        revertFocusRunnable = new Runnable() {
+            @Override
+            public void run() {
+                if (session == null || device == null || previewSurface == null) return;
+                if (recordingActive.get()) return;
+                try {
+                    lastSentZoom = -1f;
+                    session.setRepeatingRequest(buildPreviewRequest().build(), null, handler);
+                } catch (Exception ignored) {
+                }
+            }
+        };
+        handler.postDelayed(revertFocusRunnable, 1600);
+    }
+
     private void captureInternal(final float zoomRatio) {
         if (session == null || device == null || reader == null || previewSurface == null) {
             postCaptureError("Камера ещё не готова");
+            return;
+        }
+        if (recordingActive.get()) {
+            postCaptureError("Идёт запись видео");
             return;
         }
         try {
@@ -445,24 +590,8 @@ public class CameraController {
                 b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
                 b.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF);
             }
-            b.set(CaptureRequest.JPEG_QUALITY, (byte) 96);
-            float z = clampZoom(zoomRatio);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                b.set(CaptureRequest.CONTROL_ZOOM_RATIO, z);
-            }
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R && info != null) {
-                try {
-                    Rect sensor = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
-                    if (sensor != null) {
-                        int cw = Math.round(sensor.width() / z);
-                        int ch = Math.round(sensor.height() / z);
-                        int cx = sensor.left + (sensor.width() - cw) / 2;
-                        int cy = sensor.top + (sensor.height() - ch) / 2;
-                        b.set(CaptureRequest.SCALER_CROP_REGION, new Rect(cx, cy, cx + cw, cy + ch));
-                    }
-                } catch (Exception ignored) {
-                }
-            }
+            b.set(CaptureRequest.JPEG_QUALITY, (byte) 98);
+            applyZoomToRequest(b, zoomRatio);
             session.capture(b.build(), new CameraCaptureSession.CaptureCallback() {
                 @Override
                 public void onCaptureFailed(CameraCaptureSession s, CaptureRequest request, android.hardware.camera2.CaptureFailure failure) {
@@ -478,8 +607,206 @@ public class CameraController {
         }
     }
 
+    private void startVideoInternal(final File out, final int mode, final boolean withAudio, final float zoomRatio) {
+        closeVideoResources();
+        if (device == null || previewSurface == null || reader == null) {
+            postVideoError("Камера не готова");
+            return;
+        }
+        if (session != null) {
+            try {
+                session.close();
+            } catch (Exception ignored) {
+            }
+            session = null;
+        }
+        try {
+            MediaRecorder rec = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                    ? new MediaRecorder(ctx) : new MediaRecorder();
+            recorder = rec;
+            if (withAudio) {
+                rec.setAudioSource(MediaRecorder.AudioSource.CAMCORDER);
+                rec.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
+            }
+            rec.setVideoSource(MediaRecorder.VideoSource.SURFACE);
+            rec.setVideoEncoder(MediaRecorder.VideoEncoder.H264);
+            rec.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
+
+            CamcorderProfile prof = null;
+            try {
+                int cid = Integer.parseInt(cameraId);
+                if (CamcorderProfile.hasProfile(cid, CamcorderProfile.QUALITY_1080P)) {
+                    prof = CamcorderProfile.get(cid, CamcorderProfile.QUALITY_1080P);
+                } else if (CamcorderProfile.hasProfile(cid, CamcorderProfile.QUALITY_720P)) {
+                    prof = CamcorderProfile.get(cid, CamcorderProfile.QUALITY_720P);
+                } else if (CamcorderProfile.hasProfile(cid, CamcorderProfile.QUALITY_HIGH)) {
+                    prof = CamcorderProfile.get(cid, CamcorderProfile.QUALITY_HIGH);
+                }
+            } catch (Exception ignored) {
+            }
+            if (prof != null) {
+                rec.setVideoFrameRate(profInt(prof, "videoFrameRate", 30));
+                rec.setVideoEncodingBitRate(Math.max(profInt(prof, "videoBitRate", 14000000), 14000000));
+                rec.setVideoSize(profInt(prof, "videoWidth", 1920), profInt(prof, "videoHeight", 1080));
+                int vc = profInt(prof, "videoCodec", 0);
+                if (vc != 0) rec.setVideoEncoder(vc);
+                if (withAudio) {
+                    int abr = profInt(prof, "audioBitRate", 0);
+                    int asr = profInt(prof, "audioSampleRate", 0);
+                    int ach = profInt(prof, "audioChannels", 0);
+                    int ac = profInt(prof, "audioCodec", 0);
+                    rec.setAudioEncodingBitRate(abr > 0 ? abr : 192000);
+                    rec.setAudioSamplingRate(asr > 0 ? asr : 48000);
+                    rec.setAudioChannels(ach > 0 ? ach : 2);
+                    if (ac != 0) rec.setAudioEncoder(ac);
+                }
+            } else {
+                rec.setVideoFrameRate(30);
+                rec.setVideoSize(1920, 1080);
+                rec.setVideoEncodingBitRate(14000000);
+            }
+            if (mode == VIDEO_TIMELAPSE) rec.setCaptureRate(1f);
+            rec.setOrientationHint(info != null ? info.sensorOrientation : 90);
+            rec.setOutputFile(out.getAbsolutePath());
+            rec.prepare();
+
+            recorderSurface = rec.getSurface();
+            final Surface recSurf = recorderSurface;
+            List<Surface> targets = new ArrayList<>();
+            targets.add(previewSurface);
+            targets.add(recSurf);
+            outputFile = out;
+            videoMode = mode;
+
+            device.createCaptureSession(targets, new CameraCaptureSession.StateCallback() {
+                @Override
+                public void onConfigured(CameraCaptureSession s) {
+                    if (device == null) {
+                        try {
+                            s.close();
+                        } catch (Exception ignored) {
+                        }
+                        failVideoStart();
+                        return;
+                    }
+                    session = s;
+                    try {
+                        CaptureRequest.Builder b = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
+                        b.addTarget(previewSurface);
+                        b.addTarget(recSurf);
+                        b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO);
+                        b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
+                        b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
+                        applyZoomToRequest(b, zoomRatio);
+                        lastSentZoom = clampZoom(zoomRatio);
+                        s.setRepeatingRequest(b.build(), null, handler);
+                        rec.start();
+                        recordingActive.set(true);
+                        recordStartTime = SystemClock.elapsedRealtime();
+                        mainHandler.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                listener.onRecordingStarted();
+                            }
+                        });
+                    } catch (Exception e) {
+                        failVideoStart();
+                    }
+                }
+
+                @Override
+                public void onConfigureFailed(CameraCaptureSession s) {
+                    failVideoStart();
+                }
+            }, handler);
+        } catch (Exception e) {
+            failVideoStart();
+        }
+    }
+
+    private void failVideoStart() {
+        closeVideoResources();
+        if (outputFile != null) {
+            try {
+                outputFile.delete();
+            } catch (Exception ignored) {
+            }
+        }
+        recordingActive.set(false);
+        if (device != null) createSession();
+        postVideoError("Не удалось начать запись");
+    }
+
+    private void stopVideoInternal() {
+        if (recorder == null && !recordingActive.get()) return;
+        boolean ok = true;
+        try {
+            if (recorder != null) recorder.stop();
+        } catch (Exception e) {
+            ok = false;
+        }
+        long dur = SystemClock.elapsedRealtime() - recordStartTime;
+        try {
+            if (recorder != null) {
+                recorder.reset();
+                recorder.release();
+            }
+        } catch (Exception ignored) {
+        }
+        recorder = null;
+        try {
+            if (recorderSurface != null) recorderSurface.release();
+        } catch (Exception ignored) {
+        }
+        recorderSurface = null;
+        recordingActive.set(false);
+        File f = outputFile;
+        int mode = videoMode;
+        outputFile = null;
+        if (f != null && (!ok || dur < 800)) {
+            try {
+                f.delete();
+            } catch (Exception ignored) {
+            }
+            if (device != null) createSession();
+            postVideoError("Слишком короткая запись");
+            return;
+        }
+        if (device != null) createSession();
+        if (f != null) {
+            final File ff = f;
+            final int fm = mode;
+            mainHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    listener.onVideoRecorded(ff, fm);
+                }
+            });
+        }
+    }
+
+    private void closeVideoResources() {
+        try {
+            if (recorder != null) {
+                recorder.reset();
+                recorder.release();
+            }
+        } catch (Exception ignored) {
+        }
+        recorder = null;
+        try {
+            if (recorderSurface != null) recorderSurface.release();
+        } catch (Exception ignored) {
+        }
+        recorderSurface = null;
+        recordingActive.set(false);
+    }
+
     private void closeInternal() {
         opening = false;
+        if (focusTimeout != null) handler.removeCallbacks(focusTimeout);
+        if (revertFocusRunnable != null) handler.removeCallbacks(revertFocusRunnable);
+        closeVideoResources();
         if (session != null) {
             try {
                 session.close();
@@ -508,7 +835,6 @@ public class CameraController {
             }
             previewSurface = null;
         }
-        closed = true;
     }
 
     private void postError(final String msg) {
@@ -525,6 +851,33 @@ public class CameraController {
             @Override
             public void run() {
                 listener.onCaptureError(msg);
+            }
+        });
+    }
+
+    private static int profInt(Object obj, String name, int def) {
+        try {
+            java.lang.reflect.Field f = obj.getClass().getField(name);
+            return f.getInt(obj);
+        } catch (Throwable t) {
+            return def;
+        }
+    }
+
+    private void postFocusResult(final boolean success) {
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                listener.onFocusResult(success);
+            }
+        });
+    }
+
+    private void postVideoError(final String msg) {
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                listener.onVideoError(msg);
             }
         });
     }

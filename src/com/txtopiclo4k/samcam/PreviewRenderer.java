@@ -1,5 +1,6 @@
 package com.txtopiclo4k.samcam;
 
+import android.graphics.Bitmap;
 import android.graphics.SurfaceTexture;
 import android.opengl.GLES11Ext;
 import android.opengl.GLES20;
@@ -8,6 +9,7 @@ import android.opengl.GLSurfaceView;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
+import java.nio.IntBuffer;
 
 import javax.microedition.khronos.egl.EGLConfig;
 import javax.microedition.khronos.opengles.GL10;
@@ -16,6 +18,7 @@ public class PreviewRenderer implements GLSurfaceView.Renderer {
 
     public interface Listener {
         void onPreviewSurface(SurfaceTexture st);
+        void onFrameCaptured(Bitmap frame);
     }
 
     private static final String VERT =
@@ -81,8 +84,10 @@ public class PreviewRenderer implements GLSurfaceView.Renderer {
     private int rotation = 90;
     private boolean mirror = false;
     private float extraZoom = 1f;
+    private float targetAspect = 0f;
     private boolean coordsDirty = true;
     private boolean hasImage;
+    private boolean captureRequested;
 
     public PreviewRenderer(Listener l) {
         listener = l;
@@ -104,11 +109,26 @@ public class PreviewRenderer implements GLSurfaceView.Renderer {
 
     public void updateColorMatrix(float[] m, float sharp, float detail) {
         synchronized (lock) {
-            cmCol[0] = m[0];  cmCol[1] = m[5];  cmCol[2] = m[10]; cmCol[3] = m[15];
-            cmCol[4] = m[1];  cmCol[5] = m[6];  cmCol[6] = m[11]; cmCol[7] = m[16];
-            cmCol[8] = m[2];  cmCol[9] = m[7];  cmCol[10] = m[12]; cmCol[11] = m[17];
-            cmCol[12] = m[3]; cmCol[13] = m[8]; cmCol[14] = m[13]; cmCol[15] = m[18];
-            offVec[0] = m[4]; offVec[1] = m[9]; offVec[2] = m[14]; offVec[3] = 0f;
+            cmCol[0] = m[0];
+            cmCol[1] = m[5];
+            cmCol[2] = m[10];
+            cmCol[3] = m[15];
+            cmCol[4] = m[1];
+            cmCol[5] = m[6];
+            cmCol[6] = m[11];
+            cmCol[7] = m[16];
+            cmCol[8] = m[2];
+            cmCol[9] = m[7];
+            cmCol[10] = m[12];
+            cmCol[11] = m[17];
+            cmCol[12] = m[3];
+            cmCol[13] = m[8];
+            cmCol[14] = m[13];
+            cmCol[15] = m[18];
+            offVec[0] = m[4];
+            offVec[1] = m[9];
+            offVec[2] = m[14];
+            offVec[3] = 0f;
             this.sharp = sharp;
             this.detail = detail;
         }
@@ -134,6 +154,71 @@ public class PreviewRenderer implements GLSurfaceView.Renderer {
                 coordsDirty = true;
             }
         }
+    }
+
+    public void setTargetAspect(float aspect) {
+        synchronized (lock) {
+            if (Math.abs(aspect - targetAspect) > 0.0005f) {
+                targetAspect = aspect;
+                coordsDirty = true;
+            }
+        }
+    }
+
+    public void requestFrameCapture() {
+        synchronized (lock) {
+            captureRequested = true;
+        }
+        GLSurfaceView v = view;
+        if (v != null) v.requestRender();
+    }
+
+    public void screenToBuffer(float nx, float ny, float[] out) {
+        synchronized (lock) {
+            mapNdcToBufferLocked(nx, ny, out);
+        }
+    }
+
+    private void mapNdcToBufferLocked(float px, float py, float[] out) {
+        int r = rotation;
+        float av = viewW / (float) viewH;
+        float au = (r == 90 || r == 270) ? (bufH / (float) bufW) : (bufW / (float) bufH);
+        float cropW = 1f, cropH = 1f;
+        float visAspect = au;
+        if (targetAspect > 0.05f) {
+            if (targetAspect < au) cropW = targetAspect / au;
+            else if (targetAspect > au) cropH = au / targetAspect;
+            visAspect = targetAspect;
+        }
+        float sx, sy;
+        if (av <= visAspect) {
+            sx = px * av / visAspect;
+            sy = py;
+        } else {
+            sx = px;
+            sy = py * visAspect / av;
+        }
+        sx *= cropW;
+        sy *= cropH;
+        if (mirror) sx = -sx;
+        float bx, by;
+        if (r == 90) {
+            bx = -sy;
+            by = sx;
+        } else if (r == 270) {
+            bx = sy;
+            by = -sx;
+        } else if (r == 180) {
+            bx = -sx;
+            by = -sy;
+        } else {
+            bx = sx;
+            by = sy;
+        }
+        bx /= extraZoom;
+        by /= extraZoom;
+        out[0] = bx;
+        out[1] = by;
     }
 
     @Override
@@ -188,41 +273,14 @@ public class PreviewRenderer implements GLSurfaceView.Renderer {
         }
     }
 
+    private float[] outs = new float[2];
+
     private void computeTexCoordsLocked() {
-        int r = rotation;
-        float av = viewW / (float) viewH;
-        float au = (r == 90 || r == 270) ? (bufH / (float) bufW) : (bufW / (float) bufH);
         float[] p = {-1, -1, 1, -1, -1, 1, 1, 1};
         for (int i = 0; i < 4; i++) {
-            float px = p[i * 2];
-            float py = p[i * 2 + 1];
-            float sx, sy;
-            if (av <= au) {
-                sx = px * av / au;
-                sy = py;
-            } else {
-                sx = px;
-                sy = py * au / av;
-            }
-            if (mirror) sx = -sx;
-            float bx, by;
-            if (r == 90) {
-                bx = -sy;
-                by = sx;
-            } else if (r == 270) {
-                bx = sy;
-                by = -sx;
-            } else if (r == 180) {
-                bx = -sx;
-                by = -sy;
-            } else {
-                bx = sx;
-                by = sy;
-            }
-            bx /= extraZoom;
-            by /= extraZoom;
-            texCoords[i * 2] = bx * 0.5f + 0.5f;
-            texCoords[i * 2 + 1] = by * 0.5f + 0.5f;
+            mapNdcToBufferLocked(p[i * 2], p[i * 2 + 1], outs);
+            texCoords[i * 2] = outs[0] * 0.5f + 0.5f;
+            texCoords[i * 2 + 1] = outs[1] * 0.5f + 0.5f;
         }
         coordsDirty = false;
     }
@@ -275,13 +333,49 @@ public class PreviewRenderer implements GLSurfaceView.Renderer {
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
         GLES20.glDisableVertexAttribArray(aPosLoc);
         GLES20.glDisableVertexAttribArray(aTexLoc);
+
+        boolean grab;
+        synchronized (lock) {
+            grab = captureRequested;
+            captureRequested = false;
+        }
+        if (grab) captureFramebuffer();
+    }
+
+    private void captureFramebuffer() {
+        int w = viewW;
+        int h = viewH;
+        try {
+            int count = w * h;
+            ByteBuffer bb = ByteBuffer.allocateDirect(count * 4).order(ByteOrder.nativeOrder());
+            GLES20.glReadPixels(0, 0, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, bb);
+            byte[] bytes = new byte[count * 4];
+            bb.position(0);
+            bb.get(bytes);
+            int[] pixels = new int[count];
+            for (int y = 0; y < h; y++) {
+                int srcRow = (h - 1 - y) * w * 4;
+                int dstRow = y * w;
+                for (int x = 0; x < w; x++) {
+                    int o = srcRow + x * 4;
+                    int r = bytes[o] & 255;
+                    int g = bytes[o + 1] & 255;
+                    int b = bytes[o + 2] & 255;
+                    int a = bytes[o + 3] & 255;
+                    pixels[dstRow + x] = (a << 24) | (r << 16) | (g << 8) | b;
+                }
+            }
+            Bitmap bmp = Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888);
+            if (listener != null) listener.onFrameCaptured(bmp);
+        } catch (Throwable ignored) {
+        }
     }
 
     private static int compile(int type, String src) {
         int sh = GLES20.glCreateShader(type);
         GLES20.glShaderSource(sh, src);
         GLES20.glCompileShader(sh);
-        java.nio.IntBuffer ok = java.nio.IntBuffer.allocate(1);
+        IntBuffer ok = IntBuffer.allocate(1);
         GLES20.glGetShaderiv(sh, GLES20.GL_COMPILE_STATUS, ok);
         if (ok.get(0) == 0) {
             String log = GLES20.glGetShaderInfoLog(sh);
@@ -298,7 +392,7 @@ public class PreviewRenderer implements GLSurfaceView.Renderer {
         GLES20.glAttachShader(p, v);
         GLES20.glAttachShader(p, f);
         GLES20.glLinkProgram(p);
-        java.nio.IntBuffer ok = java.nio.IntBuffer.allocate(1);
+        IntBuffer ok = IntBuffer.allocate(1);
         GLES20.glGetProgramiv(p, GLES20.GL_LINK_STATUS, ok);
         if (ok.get(0) == 0) {
             String log = GLES20.glGetProgramInfoLog(p);
